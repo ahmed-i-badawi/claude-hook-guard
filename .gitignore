@@ -1,0 +1,5 @@
+/claude-hook-guard
+/claude-hook-guard.exe
+coverage.out
+*.coverprofile
+*.jsonl
