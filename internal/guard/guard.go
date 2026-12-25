@@ -49,8 +49,34 @@ var (
 	diskWipeRe     = regexp.MustCompile(`(?i)(?:^|[;&|(\s])(?:mkfs(?:\.[a-z0-9]+)?\s+|dd\b[^\n;|&]*\bof=/dev/(?:sd|nvme|vd|xvd|hd|disk))`)
 )
 
+// Options configures command evaluation behavior.
+type Options struct {
+	AllowPatterns []*regexp.Regexp
+}
+
+// CompileAllowPatterns compiles non-empty regex patterns for allow-listing commands.
+func CompileAllowPatterns(patterns []string) ([]*regexp.Regexp, error) {
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, fmt.Errorf("invalid allow pattern %q: %w", pat, err)
+		}
+		compiled = append(compiled, re)
+	}
+	return compiled, nil
+}
+
 // Evaluate parses a PreToolUse JSON payload and evaluates shell commands.
 func Evaluate(raw []byte) (HookInput, Decision, error) {
+	return EvaluateWithOptions(raw, Options{})
+}
+
+// EvaluateWithOptions parses a PreToolUse JSON payload and evaluates shell commands using opts.
+func EvaluateWithOptions(raw []byte, opts Options) (HookInput, Decision, error) {
 	var in HookInput
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return HookInput{}, Decision{}, fmt.Errorf("invalid hook JSON: %w", err)
@@ -67,7 +93,7 @@ func Evaluate(raw []byte) (HookInput, Decision, error) {
 		}
 	}
 
-	decision := CheckCommand(toolIn.Command)
+	decision := CheckCommandWithOptions(toolIn.Command, opts)
 	return in, decision, nil
 }
 
@@ -82,8 +108,17 @@ func isShellTool(name string) bool {
 
 // CheckCommand inspects a shell command string against destructive command rules.
 func CheckCommand(command string) Decision {
+	return CheckCommandWithOptions(command, Options{})
+}
+
+// CheckCommandWithOptions inspects a shell command string against destructive command rules and allow patterns.
+func CheckCommandWithOptions(command string, opts Options) Decision {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
+		return Decision{Allowed: true, Command: command}
+	}
+
+	if matchesAllowPattern(trimmed, opts.AllowPatterns) {
 		return Decision{Allowed: true, Command: command}
 	}
 
@@ -117,7 +152,7 @@ func CheckCommand(command string) Decision {
 			continue
 		}
 		if inner, ok := unwrapShellDashC(tokens); ok {
-			if d := CheckCommand(inner); !d.Allowed {
+			if d := CheckCommandWithOptions(inner, opts); !d.Allowed {
 				return Decision{
 					Allowed: false,
 					RuleID:  d.RuleID,
@@ -143,6 +178,15 @@ func CheckCommand(command string) Decision {
 	}
 
 	return Decision{Allowed: true, Command: command}
+}
+
+func matchesAllowPattern(command string, patterns []*regexp.Regexp) bool {
+	for _, re := range patterns {
+		if re.MatchString(command) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkRmRoot(tokens []string, fullCommand string) Decision {

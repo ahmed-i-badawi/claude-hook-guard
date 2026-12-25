@@ -115,3 +115,60 @@ func TestWriteAuditLog(t *testing.T) {
 		t.Fatalf("unexpected audit entry: %+v", entry)
 	}
 }
+
+func TestAllowPatterns(t *testing.T) {
+	compiled, err := CompileAllowPatterns([]string{
+		`^kubectl delete pod debug-[a-z0-9]+ -n prod$`,
+		`^git push --force-with-lease origin main$`,
+		"",
+	})
+	if err != nil {
+		t.Fatalf("CompileAllowPatterns failed: %v", err)
+	}
+	opts := Options{AllowPatterns: compiled}
+
+	allowedCases := []string{
+		"kubectl delete pod debug-123 -n prod",
+		"git push --force-with-lease origin main",
+		`bash -c "kubectl delete pod debug-abc -n prod"`,
+	}
+	for _, cmd := range allowedCases {
+		d := CheckCommandWithOptions(cmd, opts)
+		if !d.Allowed {
+			t.Fatalf("expected %q to be allowed by allow pattern, got blocked (%s: %s)", cmd, d.RuleID, d.Reason)
+		}
+	}
+
+	blockedCases := []struct {
+		cmd    string
+		ruleID string
+	}{
+		{"kubectl delete pod api-123 -n prod", "kubectl-delete-prod"},
+		{"git push --force-with-lease origin main && rm -rf /", "git-force-push-main"},
+		{"terraform destroy", "terraform-destroy"},
+	}
+	for _, tc := range blockedCases {
+		d := CheckCommandWithOptions(tc.cmd, opts)
+		if d.Allowed {
+			t.Fatalf("expected %q to remain blocked", tc.cmd)
+		}
+		if d.RuleID != tc.ruleID {
+			t.Fatalf("expected rule %q for %q, got %q", tc.ruleID, tc.cmd, d.RuleID)
+		}
+	}
+
+	payload := `{"session_id":"s2","tool_name":"Bash","tool_input":{"command":"kubectl delete pod debug-99 -n prod"}}`
+	_, d, err := EvaluateWithOptions([]byte(payload), opts)
+	if err != nil {
+		t.Fatalf("EvaluateWithOptions failed: %v", err)
+	}
+	if !d.Allowed {
+		t.Fatalf("expected payload to be allowed, got blocked: %s", d.Reason)
+	}
+}
+
+func TestCompileAllowPatternsInvalidRegex(t *testing.T) {
+	if _, err := CompileAllowPatterns([]string{`[unclosed`}); err == nil {
+		t.Fatal("expected error for invalid regex")
+	}
+}
