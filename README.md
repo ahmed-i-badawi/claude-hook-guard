@@ -61,8 +61,16 @@ Add `claude-hook-guard` under `hooks.PreToolUse` in `.claude/settings.json` or `
 
 | Flag | Default | Description |
 | --- | --- | --- |
+| `--allow-pattern` | `""` | Regex of safe command exceptions (repeatable or comma-separated) |
 | `--audit-log` | `""` | Append JSONL decision records to this file path |
 | `--version` | `false` | Print version and exit |
+
+Use `--allow-pattern` to exempt known-safe commands from built-in rules:
+
+```sh
+claude-hook-guard --allow-pattern '^kubectl delete pod tmp-[a-z0-9-]+ -n prod$'
+claude-hook-guard --allow-pattern '^git push --force-with-lease origin main$,^terraform destroy$'
+```
 
 Exit codes: `0` when allowed, `2` when blocked (reason printed to stderr), and `1` on invalid flags, malformed JSON, or audit write errors.
 
