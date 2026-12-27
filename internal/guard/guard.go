@@ -24,12 +24,13 @@ type bashToolInput struct {
 	Command string `json:"command"`
 }
 
-// Decision describes whether a tool invocation is allowed or blocked.
+// Decision describes whether a tool invocation is allowed, warned, or blocked.
 type Decision struct {
-	Allowed bool   `json:"allowed"`
-	RuleID  string `json:"rule_id,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Command string `json:"command,omitempty"`
+	Allowed bool         `json:"allowed"`
+	Action  PolicyAction `json:"action,omitempty"`
+	RuleID  string       `json:"rule_id,omitempty"`
+	Reason  string       `json:"reason,omitempty"`
+	Command string       `json:"command,omitempty"`
 }
 
 // AuditEntry is one JSONL line written when --audit-log is enabled.
@@ -52,6 +53,7 @@ var (
 // Options configures command evaluation behavior.
 type Options struct {
 	AllowPatterns []*regexp.Regexp
+	Policy        *Policy
 }
 
 // CompileAllowPatterns compiles non-empty regex patterns for allow-listing commands.
@@ -83,7 +85,11 @@ func EvaluateWithOptions(raw []byte, opts Options) (HookInput, Decision, error) 
 	}
 
 	if !isShellTool(in.ToolName) {
-		return in, Decision{Allowed: true}, nil
+		return in, Decision{
+			Allowed: true,
+			Action:  ActionAllow,
+			Reason:  fmt.Sprintf("Non-shell tool %q is allowed.", in.ToolName),
+		}, nil
 	}
 
 	var toolIn bashToolInput
@@ -111,20 +117,47 @@ func CheckCommand(command string) Decision {
 	return CheckCommandWithOptions(command, Options{})
 }
 
-// CheckCommandWithOptions inspects a shell command string against destructive command rules and allow patterns.
+// CheckCommandWithOptions inspects a shell command string against policy rules, destructive rules, and allow patterns.
 func CheckCommandWithOptions(command string, opts Options) Decision {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
-		return Decision{Allowed: true, Command: command}
+		return Decision{Allowed: true, Action: ActionAllow, Command: command}
 	}
 
 	if matchesAllowPattern(trimmed, opts.AllowPatterns) {
-		return Decision{Allowed: true, Command: command}
+		return Decision{
+			Allowed: true,
+			Action:  ActionAllow,
+			RuleID:  "allow-pattern",
+			Reason:  "Matched --allow-pattern exception.",
+			Command: command,
+		}
+	}
+
+	if r, ok := opts.Policy.matchAction(trimmed, ActionAllow); ok {
+		return Decision{
+			Allowed: true,
+			Action:  ActionAllow,
+			RuleID:  r.ID,
+			Reason:  r.Message,
+			Command: command,
+		}
+	}
+
+	if r, ok := opts.Policy.matchAction(trimmed, ActionDeny); ok {
+		return Decision{
+			Allowed: false,
+			Action:  ActionDeny,
+			RuleID:  r.ID,
+			Reason:  r.Message,
+			Command: command,
+		}
 	}
 
 	if dropDatabaseRe.MatchString(trimmed) {
 		return Decision{
 			Allowed: false,
+			Action:  ActionDeny,
 			RuleID:  "drop-database",
 			Reason:  "Blocked destructive SQL command (DROP DATABASE).",
 			Command: command,
@@ -134,12 +167,14 @@ func CheckCommandWithOptions(command string, opts Options) Decision {
 	if diskWipeRe.MatchString(trimmed) {
 		return Decision{
 			Allowed: false,
+			Action:  ActionDeny,
 			RuleID:  "disk-wipe",
 			Reason:  "Blocked destructive disk formatting or raw device write command.",
 			Command: command,
 		}
 	}
 
+	var nestedWarn *Decision
 	for _, seg := range splitSegments(trimmed) {
 		tokens := tokenize(seg)
 		if len(tokens) == 0 {
@@ -152,32 +187,56 @@ func CheckCommandWithOptions(command string, opts Options) Decision {
 			continue
 		}
 		if inner, ok := unwrapShellDashC(tokens); ok {
-			if d := CheckCommandWithOptions(inner, opts); !d.Allowed {
+			d := CheckCommandWithOptions(inner, opts)
+			if !d.Allowed {
 				return Decision{
 					Allowed: false,
+					Action:  ActionDeny,
 					RuleID:  d.RuleID,
 					Reason:  d.Reason,
 					Command: command,
 				}
 			}
+			if d.Action == ActionWarn && nestedWarn == nil {
+				copied := d
+				copied.Command = command
+				nestedWarn = &copied
+			}
 			continue
 		}
 
 		if d := checkRmRoot(tokens, command); !d.Allowed {
+			d.Action = ActionDeny
 			return d
 		}
 		if d := checkKubectlDeleteProd(tokens, command); !d.Allowed {
+			d.Action = ActionDeny
 			return d
 		}
 		if d := checkTerraformDestroy(tokens, command); !d.Allowed {
+			d.Action = ActionDeny
 			return d
 		}
 		if d := checkGitForcePushMain(tokens, command); !d.Allowed {
+			d.Action = ActionDeny
 			return d
 		}
 	}
 
-	return Decision{Allowed: true, Command: command}
+	if r, ok := opts.Policy.matchAction(trimmed, ActionWarn); ok {
+		return Decision{
+			Allowed: true,
+			Action:  ActionWarn,
+			RuleID:  r.ID,
+			Reason:  r.Message,
+			Command: command,
+		}
+	}
+	if nestedWarn != nil {
+		return *nestedWarn
+	}
+
+	return Decision{Allowed: true, Action: ActionAllow, Command: command}
 }
 
 func matchesAllowPattern(command string, patterns []*regexp.Regexp) bool {
@@ -458,7 +517,9 @@ func WriteAuditLog(logPath string, in HookInput, d Decision) error {
 	}
 
 	status := "allow"
-	if !d.Allowed {
+	if d.Action == ActionWarn {
+		status = "warn"
+	} else if !d.Allowed {
 		status = "block"
 	}
 	entry := AuditEntry{

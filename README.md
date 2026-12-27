@@ -62,6 +62,8 @@ Add `claude-hook-guard` under `hooks.PreToolUse` in `.claude/settings.json` or `
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--allow-pattern` | `""` | Regex of safe command exceptions (repeatable or comma-separated) |
+| `--policy-file` | `""` | Path to custom JSON policy file with `deny`, `allow`, and `warn` regex rules |
+| `--explain` | `false` | Print matching rule ID, decision, and reason for dry-run debugging (exits `0`) |
 | `--audit-log` | `""` | Append JSONL decision records to this file path |
 | `--version` | `false` | Print version and exit |
 
@@ -70,6 +72,49 @@ Use `--allow-pattern` to exempt known-safe commands from built-in rules:
 ```sh
 claude-hook-guard --allow-pattern '^kubectl delete pod tmp-[a-z0-9-]+ -n prod$'
 claude-hook-guard --allow-pattern '^git push --force-with-lease origin main$,^terraform destroy$'
+```
+
+## Custom policy file (`--policy-file`)
+
+Load project-specific `allow`, `deny`, and `warn` regex rules with custom rule IDs and messages:
+
+```json
+{
+  "rules": [
+    {
+      "id": "allow-tmp-prod-pod",
+      "action": "allow",
+      "pattern": "^kubectl delete pod tmp-[a-z0-9]+ -n prod$",
+      "message": "Allowed cleanup of ephemeral tmp pod in prod."
+    },
+    {
+      "id": "deny-curl-pipe-sh",
+      "action": "deny",
+      "pattern": "curl\\b.*\\|\\s*(?:ba)?sh\\b",
+      "message": "Blocked piping remote script directly into a shell."
+    },
+    {
+      "id": "warn-chmod-777",
+      "action": "warn",
+      "pattern": "\\bchmod\\s+(-R\\s+)?777\\b",
+      "message": "Permissive chmod 777 detected."
+    }
+  ]
+}
+```
+
+Precedence: `--allow-pattern` and policy `allow` rules run first, followed by policy `deny` and built-in destructive rules (exit `2`), and finally policy `warn` rules (exit `0` with a warning on stderr and `"decision":"warn"` in the audit log).
+
+## Dry-run debugging (`--explain`)
+
+Inspect how a payload is evaluated without blocking or writing an audit record:
+
+```sh
+$ echo '{"tool_name":"Bash","tool_input":{"command":"npm publish"}}' | claude-hook-guard --policy-file policy.json --explain
+decision: deny
+rule_id:  deny-npm-publish
+reason:   Blocked direct npm publish.
+command:  npm publish
 ```
 
 Exit codes: `0` when allowed, `2` when blocked (reason printed to stderr), and `1` on invalid flags, malformed JSON, or audit write errors.
